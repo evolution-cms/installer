@@ -95,7 +95,7 @@ This command will:
 - Prompt you for admin user credentials and directory
 - Prompt you for installation language
 - Prompt you to choose a project preset from `evolution-cms-presets` or enter a custom preset source
-- Download and install Evolution CMS (latest compatible version or from specific branch)
+- Download and install Evolution CMS from the latest compatible release, a branch, or an exact commit
 - Configure the database connection
 - Run migrations and seeders
 - Create the admin user
@@ -140,6 +140,7 @@ evo install my-project --extras=legacy-store:84@1.12.2  # Install a Legacy Store
 - `--admin-directory`: Admin directory name (default: `manager`)
 - `--language`: Installation language (default: `en`)
 - `--branch`: Install from specific Git branch (e.g., `3.5.x`, `develop`, `nightly`, `main`) instead of latest release
+- `--commit`: Install from an exact 40-character Git commit SHA in `evolution-cms/evolution`. Mutually exclusive with `--branch`.
 - `--force`: Force install even if directory exists
 - `--log`: Always write installer log to `log.md`
 - `--cli`: Run in non-interactive CLI mode (no TUI)
@@ -170,6 +171,28 @@ Notes:
 - `--extras` works in both TUI and CLI; when provided, the Extras selection screen is skipped and installation starts immediately.
 - Released Extras without an explicit `@version` are installed with Composer constraint `*`, so later Composer updates can pick up newer package versions. Dev-only Extras without releases use their default branch constraint, for example `dev-main`.
 - Legacy Store packages are selected by their catalog ID in CLI mode, e.g. `--extras=legacy-store:84@1.12.2`.
+
+### Headless SQLite install with a locked core
+
+Use a released installer version that includes `--commit`. Install that version with Composer and put its global bin directory on `PATH`. The `evo` executable uses the PHP files from that installer package.
+
+The installer requires PHP 8.3 or newer and Composer 2 on `PATH`. Use the PHP version and extensions required by the pinned core's `core/composer.json`. Enable `mysqli` and `zip` for the installer package and `pdo_sqlite` for SQLite. The CLI fetches the core archive from GitHub and runs Composer for core dependencies.
+
+Set `EVO_ADMIN_PASSWORD` in the process environment before running the command. Set `EVO_CORE_SHA` to the full commit SHA from your project's lock and `EVO_PRESET_DIR` to the absolute path of the local project preset.
+
+```bash
+evo install ./dev-site --cli \
+  --commit="$EVO_CORE_SHA" \
+  --db-type=sqlite --db-name=development.sqlite \
+  --admin-email=dev@example.test \
+  --preset="$EVO_PRESET_DIR" </dev/null
+```
+
+The installer verifies the commit recorded in the ZIP before copying core files. A missing commit, a failed download, or a mismatched archive stops the install. The preset is applied by the pinned core's `preset:install` command, which recognizes presets with a single theme under `themes/` or a single package under `core/custom/packages/`. The SQLite file is created at `dev-site/core/database/development.sqlite`.
+
+- Exit `0` means the install succeeded. The CLI creates `core/.install` after the core and preset steps complete.
+- Exit `1` means a prerequisite or install step failed, or the target already contains an installation. A rerun without `--force` refuses an existing site before writing to SQLite.
+- Exit `2` means invalid arguments, such as a shortened SHA or a combined `--commit` and `--branch`.
 
 ## Project Presets
 

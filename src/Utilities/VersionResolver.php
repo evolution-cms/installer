@@ -277,6 +277,11 @@ class VersionResolver
         return "https://github.com/" . self::GITHUB_REPO . "/archive/refs/heads/{$branch}.zip";
     }
 
+    public function getCommitDownloadUrl(string $commit): string
+    {
+        return "https://github.com/" . self::GITHUB_REPO . "/archive/{$commit}.zip";
+    }
+
     /**
      * Get latest version (without compatibility check).
      *

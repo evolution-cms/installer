@@ -204,6 +204,14 @@ func runInstall(ctx context.Context, args []string) int {
 	fs.BoolVar(force, "f", false, "Force installation even if directory exists")
 
 	branch := fs.String("branch", "", "Install from specific Git branch instead of latest release")
+	var commit string
+	fs.Func("commit", "Install from a full 40-character Evolution CMS commit SHA", func(value string) error {
+		if matched, _ := regexp.MatchString(`^[0-9a-fA-F]{40}$`, value); !matched {
+			return errors.New("expected a full 40-character hexadecimal commit SHA")
+		}
+		commit = strings.ToLower(value)
+		return nil
+	})
 	preset := fs.String("preset", "", "Project-layer preset spec (name, owner/repo, Git URL, or local path; optional @ref)")
 
 	dbType := fs.String("db-type", "", "Database type (mysql, pgsql, sqlite, sqlsrv)")
@@ -215,7 +223,7 @@ func runInstall(ctx context.Context, args []string) int {
 
 	adminUsername := fs.String("admin-username", "", "Admin username")
 	adminEmail := fs.String("admin-email", "", "Admin email")
-	adminPassword := fs.String("admin-password", "", "Admin password")
+	adminPassword := fs.String("admin-password", "", "Admin password (CLI also accepts EVO_ADMIN_PASSWORD)")
 	adminDirectory := fs.String("admin-directory", "", "Admin directory (default: manager)")
 	language := fs.String("language", "", "Installation language (e.g., en, uk)")
 	githubPat := fs.String("github-pat", "", "GitHub PAT token for API requests")
@@ -235,6 +243,10 @@ func runInstall(ctx context.Context, args []string) int {
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}
+	if commit != "" && strings.TrimSpace(*branch) != "" {
+		fmt.Fprintln(os.Stderr, "--commit and --branch cannot be combined")
+		return 2
+	}
 	if strings.TrimSpace(installDir) == "" && *cliMode {
 		installDir = "."
 	}
@@ -252,6 +264,7 @@ func runInstall(ctx context.Context, args []string) int {
 		Dir:                installDir,
 		SelfVersion:        Version,
 		Branch:             strings.TrimSpace(*branch),
+		Commit:             commit,
 		Preset:             strings.TrimSpace(*preset),
 		ComposerClearCache: *composerClearCache,
 		ComposerUpdate:     *composerUpdate,
@@ -374,7 +387,7 @@ func splitInstallArgs(args []string) (installDir string, flagArgs []string, err 
 
 	expectsValue := func(flag string) bool {
 		switch flag {
-		case "branch", "preset", "db-type", "db-host", "db-port", "db-name", "db-user", "db-password",
+		case "branch", "commit", "preset", "db-type", "db-host", "db-port", "db-name", "db-user", "db-password",
 			"admin-username", "admin-email", "admin-password", "admin-directory", "language", "github-pat", "github_pat",
 			"extras", "skills", "skills-source", "skills-ref":
 			return true
@@ -559,6 +572,7 @@ func printUsage() {
 	fmt.Println("Common flags:")
 	fmt.Println("  -f, --force                Force installation even if directory exists")
 	fmt.Println("  --branch=<name>            Install from Git branch (e.g., main or master)")
+	fmt.Println("  --commit=<sha>             Install from a full 40-character core commit SHA")
 	fmt.Println("  --preset=<spec>            Apply project preset; omit to choose it in TUI")
 	fmt.Println("  --db-type=<driver>         mysql|pgsql|sqlite|sqlsrv")
 	fmt.Println("  --db-name=<name|path>      Database name (or SQLite file path)")
