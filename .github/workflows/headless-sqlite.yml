@@ -1,0 +1,32 @@
+name: Headless SQLite
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.4"
+          extensions: curl, dom, gd, mbstring, mysqli, pdo_sqlite, zip
+          tools: composer:v2
+          coverage: none
+      - name: Build standalone CLI and install PHP package dependencies
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -ldflags "-s -w -X main.Version=dev-ci" -o bin/evo.bin ./cmd/evo
+          composer install --no-interaction --no-dev --no-scripts --prefer-dist
+      - name: Install pinned core with a local preset and SQLite
+        run: bash tests/smoke/headless-sqlite.sh bin/evo
