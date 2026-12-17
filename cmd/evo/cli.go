@@ -65,7 +65,10 @@ func applyCLIDefaults(opt *installengine.Options) error {
 
 	adminPassword := strings.TrimSpace(opt.AdminPassword)
 	if adminPassword == "" {
-		return errors.New("CLI mode requires --admin-password")
+		adminPassword = strings.TrimSpace(os.Getenv("EVO_ADMIN_PASSWORD"))
+	}
+	if adminPassword == "" {
+		return errors.New("CLI mode requires EVO_ADMIN_PASSWORD or --admin-password")
 	}
 	if len([]rune(adminPassword)) < 6 {
 		return errors.New("--admin-password must be at least 6 characters long")

@@ -32,6 +32,7 @@ type Options struct {
 	SelfVersion string
 
 	Branch             string
+	Commit             string
 	Preset             string
 	ComposerClearCache bool
 	ComposerUpdate     bool
@@ -101,110 +102,8 @@ func (e *Engine) Run(ctx context.Context, ch chan<- domain.Event, actions <-chan
 			},
 		})
 
-		// Internal startup: detect highest stable release version (by semver).
-		const releaseStepID = "fetch_release_version"
-		_ = emit(domain.Event{
-			Type:     domain.EventStepStart,
-			StepID:   releaseStepID,
-			Source:   "install",
-			Severity: domain.SeverityInfo,
-			Payload: domain.StepStartPayload{
-				Label: "Detect latest stable version (by semver)",
-				Index: 0,
-				Total: 0,
-			},
-		})
-		_ = emit(domain.Event{
-			Type:     domain.EventLog,
-			StepID:   releaseStepID,
-			Source:   "install",
-			Severity: domain.SeverityInfo,
-			Payload: domain.LogPayload{
-				Message: "Fetching releases…",
-			},
-		})
-		_ = emit(domain.Event{
-			Type:     domain.EventProgress,
-			StepID:   releaseStepID,
-			Source:   "install",
-			Severity: domain.SeverityInfo,
-			Payload: domain.ProgressPayload{
-				Current: 0,
-				Total:   100,
-				Unit:    "pct",
-			},
-		})
-
-		releaseInfo, _, err := release.DetectHighestStable(ctx, "evolution-cms", "evolution", release.DetectOptions{
-			MaxPages: 3,
-			CacheTTL: time.Hour,
-			OnPageFetched: func(page int) {
-				if page == 1 {
-					_ = emit(domain.Event{
-						Type:     domain.EventProgress,
-						StepID:   releaseStepID,
-						Source:   "install",
-						Severity: domain.SeverityInfo,
-						Payload: domain.ProgressPayload{
-							Current: 50,
-							Total:   100,
-							Unit:    "pct",
-						},
-					})
-				}
-			},
-		})
-		if err != nil {
-			_ = emit(domain.Event{
-				Type:     domain.EventWarning,
-				StepID:   releaseStepID,
-				Source:   "install",
-				Severity: domain.SeverityWarn,
-				Payload: domain.LogPayload{
-					Message: "Unable to fetch release info; continuing…",
-					Fields:  map[string]string{"error": err.Error()},
-				},
-			})
-			_ = emit(domain.Event{
-				Type:     domain.EventStepDone,
-				StepID:   releaseStepID,
-				Source:   "install",
-				Severity: domain.SeverityWarn,
-				Payload:  domain.StepDonePayload{OK: false},
-			})
-		} else {
-			tag := releaseInfo.Tag
-			if tag == "" && releaseInfo.HighestVersion != "" {
-				tag = "v" + releaseInfo.HighestVersion
-			}
-			msg := "Highest stable release: " + tag
-			_ = emit(domain.Event{
-				Type:     domain.EventLog,
-				StepID:   releaseStepID,
-				Source:   "install",
-				Severity: domain.SeverityInfo,
-				Payload: domain.LogPayload{
-					Message: msg,
-				},
-			})
-			_ = emit(domain.Event{
-				Type:     domain.EventProgress,
-				StepID:   releaseStepID,
-				Source:   "install",
-				Severity: domain.SeverityInfo,
-				Payload: domain.ProgressPayload{
-					Current: 100,
-					Total:   100,
-					Unit:    "pct",
-				},
-			})
-			_ = emit(domain.Event{
-				Type:     domain.EventStepDone,
-				StepID:   releaseStepID,
-				Source:   "install",
-				Severity: domain.SeverityInfo,
-				Payload:  releaseInfo,
-			})
+		if e.opt.Commit == "" {
+			reportLatestCoreRelease(ctx, emit)
 		}
 
 		// Internal startup: check system status via PHP adapter.
@@ -278,7 +177,7 @@ func (e *Engine) Run(ctx context.Context, ch chan<- domain.Event, actions <-chan
 			})
 		}
 
-		if e.maybeOfferSelfUpdate(ctx, emit, actions) {
+		if e.opt.Commit == "" && e.maybeOfferSelfUpdate(ctx, emit, actions) {
 			return
 		}
 
@@ -663,11 +562,16 @@ func (e *Engine) Run(ctx context.Context, ch chan<- domain.Event, actions <-chan
 				},
 			})
 
+			probeName := dbName
+			if dbType == "sqlite" && e.opt.Commit != "" && dbName != "" {
+				// Leave the target SQLite file untouched until the core pin is verified.
+				probeName = ":memory:"
+			}
 			okConn, msg, err := testDatabaseConnection(ctx, workDir, dbConfig{
 				Type:     dbType,
 				Host:     dbHost,
 				Port:     dbPort,
-				Name:     dbName,
+				Name:     probeName,
 				User:     dbUser,
 				Password: dbPassword,
 			})
@@ -998,6 +902,7 @@ func (e *Engine) Run(ctx context.Context, ch chan<- domain.Event, actions <-chan
 			Language:           lang,
 			Force:              e.opt.Force,
 			Branch:             strings.TrimSpace(e.opt.Branch),
+			Commit:             e.opt.Commit,
 			Preset:             selectedPreset,
 			WorkDir:            workDir,
 			ComposerClearCache: e.opt.ComposerClearCache,
@@ -1034,6 +939,113 @@ func (e *Engine) Run(ctx context.Context, ch chan<- domain.Event, actions <-chan
 		e.maybeRunSkillsInstall(ctx, emit, workDir)
 		e.cleanupExtrasRuntimeArtifacts(emit, workDir)
 	}()
+}
+
+func reportLatestCoreRelease(ctx context.Context, emit func(domain.Event) bool) {
+	const releaseStepID = "fetch_release_version"
+	_ = emit(domain.Event{
+		Type:     domain.EventStepStart,
+		StepID:   releaseStepID,
+		Source:   "install",
+		Severity: domain.SeverityInfo,
+		Payload: domain.StepStartPayload{
+			Label: "Detect latest stable version (by semver)",
+			Index: 0,
+			Total: 0,
+		},
+	})
+	_ = emit(domain.Event{
+		Type:     domain.EventLog,
+		StepID:   releaseStepID,
+		Source:   "install",
+		Severity: domain.SeverityInfo,
+		Payload: domain.LogPayload{
+			Message: "Fetching releases…",
+		},
+	})
+	_ = emit(domain.Event{
+		Type:     domain.EventProgress,
+		StepID:   releaseStepID,
+		Source:   "install",
+		Severity: domain.SeverityInfo,
+		Payload: domain.ProgressPayload{
+			Current: 0,
+			Total:   100,
+			Unit:    "pct",
+		},
+	})
+
+	releaseInfo, _, err := release.DetectHighestStable(ctx, "evolution-cms", "evolution", release.DetectOptions{
+		MaxPages: 3,
+		CacheTTL: time.Hour,
+		OnPageFetched: func(page int) {
+			if page == 1 {
+				_ = emit(domain.Event{
+					Type:     domain.EventProgress,
+					StepID:   releaseStepID,
+					Source:   "install",
+					Severity: domain.SeverityInfo,
+					Payload: domain.ProgressPayload{
+						Current: 50,
+						Total:   100,
+						Unit:    "pct",
+					},
+				})
+			}
+		},
+	})
+	if err != nil {
+		_ = emit(domain.Event{
+			Type:     domain.EventWarning,
+			StepID:   releaseStepID,
+			Source:   "install",
+			Severity: domain.SeverityWarn,
+			Payload: domain.LogPayload{
+				Message: "Unable to fetch release info; continuing…",
+				Fields:  map[string]string{"error": err.Error()},
+			},
+		})
+		_ = emit(domain.Event{
+			Type:     domain.EventStepDone,
+			StepID:   releaseStepID,
+			Source:   "install",
+			Severity: domain.SeverityWarn,
+			Payload:  domain.StepDonePayload{OK: false},
+		})
+	} else {
+		tag := releaseInfo.Tag
+		if tag == "" && releaseInfo.HighestVersion != "" {
+			tag = "v" + releaseInfo.HighestVersion
+		}
+		msg := "Highest stable release: " + tag
+		_ = emit(domain.Event{
+			Type:     domain.EventLog,
+			StepID:   releaseStepID,
+			Source:   "install",
+			Severity: domain.SeverityInfo,
+			Payload: domain.LogPayload{
+				Message: msg,
+			},
+		})
+		_ = emit(domain.Event{
+			Type:     domain.EventProgress,
+			StepID:   releaseStepID,
+			Source:   "install",
+			Severity: domain.SeverityInfo,
+			Payload: domain.ProgressPayload{
+				Current: 100,
+				Total:   100,
+				Unit:    "pct",
+			},
+		})
+		_ = emit(domain.Event{
+			Type:     domain.EventStepDone,
+			StepID:   releaseStepID,
+			Source:   "install",
+			Severity: domain.SeverityInfo,
+			Payload:  releaseInfo,
+		})
+	}
 }
 
 func (e *Engine) chooseProjectPreset(ctx context.Context, emit func(domain.Event) bool, actions <-chan domain.Action) (string, bool) {
@@ -1234,6 +1246,7 @@ type phpNewOptions struct {
 
 	Force   bool
 	Branch  string
+	Commit  string
 	Preset  string
 	WorkDir string
 
@@ -1325,12 +1338,14 @@ func runPHPNewCommand(ctx context.Context, emit func(domain.Event) bool, opt php
 		"--db-password=" + opt.DBPassword,
 		"--admin-username=" + opt.AdminUsername,
 		"--admin-email=" + opt.AdminEmail,
-		"--admin-password=" + opt.AdminPassword,
 		"--admin-directory=" + opt.AdminDirectory,
 		"--language=" + opt.Language,
 	}
 	if strings.TrimSpace(opt.Branch) != "" {
 		args = append(args, "--branch="+strings.TrimSpace(opt.Branch))
+	}
+	if opt.Commit != "" {
+		args = append(args, "--commit="+opt.Commit)
 	}
 	if strings.TrimSpace(opt.Preset) != "" {
 		args = append(args, "--preset="+strings.TrimSpace(opt.Preset))
@@ -1356,7 +1371,7 @@ func runPHPNewCommand(ctx context.Context, emit func(domain.Event) bool, opt php
 		cmd.Dir = opt.WorkDir
 	}
 	env := append([]string(nil), os.Environ()...)
-	env = append(env, "CI=1")
+	env = append(env, "CI=1", "EVO_ADMIN_PASSWORD="+opt.AdminPassword)
 	// Some older PHP installer versions connect to PostgreSQL without dbname to validate
 	// credentials. PostgreSQL defaults dbname to the username in that case. Setting
 	// PGDATABASE ensures those connection attempts use a maintenance database instead.

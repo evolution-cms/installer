@@ -62,6 +62,7 @@ class InstallCommand extends Command
             ->addOption('github-pat', null, InputOption::VALUE_OPTIONAL, 'GitHub PAT token for API requests')
             ->addOption('github_pat', null, InputOption::VALUE_OPTIONAL, 'GitHub PAT token for API requests')
             ->addOption('branch', null, InputOption::VALUE_OPTIONAL, 'Install from specific Git branch (e.g., develop, nightly, main) instead of latest release')
+            ->addOption('commit', null, InputOption::VALUE_REQUIRED, 'Install from a full 40-character Evolution CMS commit SHA')
             ->addOption('language', null, InputOption::VALUE_OPTIONAL, 'The installation language')
             ->addOption('composer-clear-cache', null, InputOption::VALUE_NONE, 'Clear Composer cache before install')
             ->addOption('composer-update', null, InputOption::VALUE_NONE, 'Use composer update instead of install during setup')
@@ -74,6 +75,17 @@ class InstallCommand extends Command
      */
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
+        $branch = $input->getOption('branch');
+        $commit = $input->getOption('commit');
+        if ($commit !== null && (strlen($commit) !== 40 || !ctype_xdigit($commit))) {
+            $output->writeln('<error>--commit requires a full 40-character hexadecimal commit SHA.</error>');
+            return Command::INVALID;
+        }
+        if ($commit !== null && trim((string) $branch) !== '') {
+            $output->writeln('<error>--commit and --branch cannot be combined.</error>');
+            return Command::INVALID;
+        }
+
         $output->writeln('Starting system installation...');
 
         $this->tui = new TuiRenderer($output);
@@ -116,8 +128,7 @@ class InstallCommand extends Command
         $options['composer_update'] = (bool) $input->getOption('composer-update');
 
         // Step 3: Download Evolution CMS
-        $branch = $input->getOption('branch');
-        $this->downloadEvolutionCMS($name, $options, $branch);
+        $this->downloadEvolutionCMS($name, $options, $branch, $commit === null ? null : strtolower($commit));
 
         // Step 4: Install Evolution CMS (clean installation)
         $this->installEvolutionCMS($name, $options);
@@ -134,15 +145,11 @@ class InstallCommand extends Command
         // Show admin panel access information
         $adminDirectory = $options['admin']['directory'] ?? 'manager';
         $adminUsername = $options['admin']['username'] ?? 'admin';
-        $adminPassword = $options['admin']['password'] ?? '';
         $baseUrl = $this->detectBaseUrl($name, $installInCurrentDir);
         $adminUrl = "{$baseUrl}/{$adminDirectory}";
 
         $this->tui->addLog("Admin panel: <fg=cyan>{$adminUrl}</>");
         $this->tui->addLog("Username: <fg=yellow>{$adminUsername}</>");
-        if (!empty($adminPassword)) {
-            $this->tui->addLog("Password: <fg=yellow>{$adminPassword}</>");
-        }
 
         return Command::SUCCESS;
     }
@@ -223,7 +230,11 @@ class InstallCommand extends Command
             }
 
             // Test database connection
-            if ($this->testDatabaseConnection($inputs['database'])) {
+            $databaseProbe = $inputs['database'];
+            if ($input->getOption('commit') !== null && $databaseProbe['type'] === 'sqlite' && !empty($databaseProbe['name'])) {
+                $databaseProbe['name'] = ':memory:';
+            }
+            if ($this->testDatabaseConnection($databaseProbe)) {
                 $databaseConnected = true;
             } else {
                 if (!$input->isInteractive()) {
@@ -244,7 +255,11 @@ class InstallCommand extends Command
         // Admin configuration (only after successful DB connection)
         $inputs['admin']['username'] = ($input->getOption('admin-username') !== null) ? $input->getOption('admin-username') : $this->askAdminUsername();
         $inputs['admin']['email'] = ($input->getOption('admin-email') !== null) ? $input->getOption('admin-email') : $this->askAdminEmail();
-        $inputs['admin']['password'] = ($input->getOption('admin-password') !== null) ? $input->getOption('admin-password') : $this->askAdminPassword();
+        $adminPassword = getenv('EVO_ADMIN_PASSWORD');
+        putenv('EVO_ADMIN_PASSWORD');
+        unset($_ENV['EVO_ADMIN_PASSWORD'], $_SERVER['EVO_ADMIN_PASSWORD']);
+        $inputs['admin']['password'] = $input->getOption('admin-password')
+            ?? ($adminPassword !== false ? $adminPassword : $this->askAdminPassword());
         $adminDirectoryInput = ($input->getOption('admin-directory') !== null) ? $input->getOption('admin-directory') : $this->askAdminDirectory();
         $inputs['admin']['directory'] = $this->sanitizeAdminDirectory($adminDirectoryInput);
         $inputs['language'] = ($input->getOption('language') !== null) ? $input->getOption('language') : $this->askLanguage();
@@ -817,9 +832,9 @@ class InstallCommand extends Command
     }
 
     /**
-     * Download Evolution CMS with compatible version check or from branch.
+     * Download Evolution CMS from a compatible release, branch, or exact commit.
      */
-    protected function downloadEvolutionCMS(string $name, array $options, ?string $branch = null): void
+    protected function downloadEvolutionCMS(string $name, array $options, ?string $branch = null, ?string $commit = null): void
     {
         $this->tui->clearLogs();
         $versionResolver = new VersionResolver();
@@ -831,7 +846,10 @@ class InstallCommand extends Command
         $composerRepository = null;
         $preferSource = false;
 
-        if ($branch !== null && trim($branch) !== '') {
+        if ($commit !== null) {
+            $sourceLabel = "commit {$commit}";
+            $this->tui->addLog("Downloading Evolution CMS {$sourceLabel}...");
+        } elseif ($branch !== null && trim($branch) !== '') {
             $branch = trim($branch);
             $this->tui->addLog("Preparing Evolution CMS from branch: {$branch}...");
 
@@ -873,54 +891,95 @@ class InstallCommand extends Command
             $sourceLabel = "version {$versionTag}";
         }
 
-        $tempDir = rtrim(sys_get_temp_dir(), "/\\") . '/evo-installer-' . uniqid('', true);
+        $tempDir = rtrim(sys_get_temp_dir(), "/\\") . '/evo-installer-' . bin2hex(random_bytes(8));
 
         try {
-            $composerWorkDir = rtrim(sys_get_temp_dir(), "/\\");
-            $composerCommand = $this->resolveComposerCommand($composerWorkDir);
-
-            $args = [
-                'create-project',
-                $preferSource ? '--prefer-source' : '--prefer-dist',
-                '--no-install',
-                'evolution-cms/evolution',
-                $tempDir,
-            ];
-            if (is_array($composerRepository)) {
-                $args[] = '--stability=dev';
-                $args[] = '--repository=' . json_encode($composerRepository, JSON_UNESCAPED_SLASHES);
-                $args[] = '--remove-vcs';
-            }
-            if (is_string($composerConstraint) && trim($composerConstraint) !== '') {
-                $args[] = trim($composerConstraint);
-            }
-
-            $process = $this->runComposer($composerCommand, $args, $composerWorkDir);
-            if (!$process->isSuccessful()) {
-                $out = $this->sanitizeComposerOutput($process->getOutput() . "\n" . $process->getErrorOutput());
-                throw new \RuntimeException(trim($out) !== '' ? trim($out) : 'Composer create-project failed.');
+            if ($commit !== null) {
+                $source = $this->stageCommitArchive($commit, $versionResolver->getCommitDownloadUrl($commit), $tempDir);
+            } else {
+                $this->stageComposerProject($tempDir, $composerConstraint, $composerRepository, $preferSource);
+                $source = $tempDir;
             }
 
             $this->tui->replaceLastLogs('<fg=green>✔</> Download completed.');
 
             $this->tui->addLog('Extracting files...');
-            $this->copyDirectoryWithProgress($tempDir, $targetPath);
+            $this->copyDirectoryWithProgress($source, $targetPath);
+        } catch (\Throwable $e) {
             $this->removeDirectory($tempDir);
-
-            $this->tui->addLog("Evolution CMS from {$sourceLabel} downloaded and extracted successfully!", 'success');
-
-            // Mark Step 3 (Download Evolution CMS) as completed
-            $this->steps['download']['completed'] = true;
-            $this->tui->setQuestTrack($this->steps);
-        } catch (\Exception $e) {
-            // Clean up on error
-            if (is_dir($tempDir)) {
-                $this->removeDirectory($tempDir);
-            }
-
             $this->tui->addLog('Failed to download Evolution CMS: ' . $e->getMessage(), 'error');
             throw $e;
         }
+
+        $this->removeDirectory($tempDir);
+        $this->tui->addLog("Evolution CMS from {$sourceLabel} downloaded and extracted successfully!", 'success');
+        $this->steps['download']['completed'] = true;
+        $this->tui->setQuestTrack($this->steps);
+    }
+
+    protected function stageComposerProject(string $tempDir, string $constraint, ?array $repository, bool $preferSource): void
+    {
+        $composerWorkDir = sys_get_temp_dir();
+        $composerCommand = $this->resolveComposerCommand($composerWorkDir);
+
+        $args = [
+            'create-project',
+            $preferSource ? '--prefer-source' : '--prefer-dist',
+            '--no-install',
+            'evolution-cms/evolution',
+            $tempDir,
+        ];
+        if ($repository !== null) {
+            $args[] = '--stability=dev';
+            $args[] = '--repository=' . json_encode($repository, JSON_UNESCAPED_SLASHES);
+            $args[] = '--remove-vcs';
+        }
+        $args[] = $constraint;
+
+        $process = $this->runComposer($composerCommand, $args, $composerWorkDir);
+        if (!$process->isSuccessful()) {
+            $out = $this->sanitizeComposerOutput($process->getOutput() . "\n" . $process->getErrorOutput());
+            throw new \RuntimeException(trim($out) !== '' ? trim($out) : 'Composer create-project failed.');
+        }
+    }
+
+    protected function stageCommitArchive(string $commit, string $url, string $tempDir): string
+    {
+        if (!mkdir($tempDir, 0700)) {
+            throw new \RuntimeException('Could not create a temporary directory for the Evolution CMS archive.');
+        }
+        $archivePath = $tempDir . '/evolution.zip';
+        $client = new Client(['connect_timeout' => 15, 'timeout' => 120]);
+        $response = $client->get($url, [
+            'allow_redirects' => ['protocols' => ['https']],
+            'http_errors' => false,
+            'sink' => $archivePath,
+        ]);
+        if ($response->getStatusCode() !== 200) {
+            throw new \RuntimeException("Could not download commit {$commit}: HTTP " . $response->getStatusCode() . '.');
+        }
+
+        $archive = new \ZipArchive();
+        if ($archive->open($archivePath) !== true) {
+            throw new \RuntimeException("Could not open the Evolution CMS ZIP for commit {$commit}.");
+        }
+        try {
+            // Git archive records the full commit SHA in the ZIP comment.
+            if ($archive->getArchiveComment() !== $commit) {
+                throw new \RuntimeException("Evolution CMS archive does not match commit {$commit}.");
+            }
+            if (!$archive->extractTo($tempDir)) {
+                throw new \RuntimeException("Could not extract the Evolution CMS archive for commit {$commit}.");
+            }
+        } finally {
+            $archive->close();
+        }
+
+        $source = $tempDir . '/evolution-' . $commit;
+        if (!is_file($source . '/index.php') || !is_file($source . '/core/artisan')) {
+            throw new \RuntimeException("Evolution CMS archive for commit {$commit} is missing required files.");
+        }
+        return $source;
     }
 
     /**
